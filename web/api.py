@@ -139,6 +139,13 @@ def edit(item: int, body: Edit):
         return card
 
 
+@app.get("/me/start")
+def start(user: Guest):
+    with transaction() as db:
+        row = db.execute("SELECT name, consent FROM guests WHERE id=?", (user,)).fetchone()
+        return {"guest_id": user, "name": row["name"], "consent": bool(row["consent"])}
+
+
 @app.put("/me/consent")
 def consent(body: Consent, user: Guest):
     with transaction(True) as db:
