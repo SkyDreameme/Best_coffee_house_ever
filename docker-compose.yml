@@ -1,0 +1,13 @@
+services:
+  api:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_PATH: /var/lib/coffee/app.db
+    volumes:
+      - coffee_data:/var/lib/coffee
+    ports:
+      - "127.0.0.1:8000:8000"
+    command: sh -c "python -m scripts.seed && exec python -m uvicorn web.api:app --host 0.0.0.0"
+volumes:
+  coffee_data:

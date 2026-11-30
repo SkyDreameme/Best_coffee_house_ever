@@ -1,0 +1,65 @@
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env")
+
+
+def demo(name):
+    return json.loads((ROOT / "data/demo" / f"{name}.json").read_text(encoding="utf8"))
+
+
+@contextmanager
+def transaction(write=False):
+    path = Path(os.environ.get("DATABASE_PATH") or "data/app.db")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=10)
+    db.row_factory = sqlite3.Row
+    try:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        yield db
+        db.commit()
+    finally:
+        db.close()
+
+
+def initialize():
+    statements = (ROOT / "core/schema.sql").read_text().split(";")
+    with transaction(True) as db:
+        for statement in statements:
+            if statement.strip():
+                db.execute(statement)
+
+
+def password_hash(password, salt):
+    return hashlib.scrypt(password.encode(), salt=salt, n=16384, r=8, p=1)
+
+
+def seed():
+    users = demo("users")
+    manager = next(u for u in users["staff"] if u["role"] == "manager")
+    password = os.environ.get(manager["password_env"])
+    if not password:
+        raise SystemExit("Задайте MANAGER_PASSWORD в .env")
+    descriptions = json.loads((ROOT / "core/descriptions.json").read_text(encoding="utf8"))
+    initialize()
+    with transaction(True) as db:
+        for card in demo("menu"):
+            card.setdefault("description", descriptions[str(card["id"])])
+            db.execute("INSERT OR IGNORE INTO menu VALUES (?,?)", (card["id"], json.dumps(card)))
+        for guest in users["guests"]:
+            db.execute("INSERT OR IGNORE INTO guests(id,name) VALUES (?,?)", (guest["tg_id"], guest["name"]))
+        row = db.execute("SELECT * FROM staff WHERE login=?", (manager["login"],)).fetchone()
+        if not row or not secrets.compare_digest(password_hash(password, row["salt"]), row["digest"]):
+            salt = secrets.token_bytes(16)
+            db.execute("INSERT INTO staff VALUES (?,?,?,?) ON CONFLICT(login) DO UPDATE SET salt=excluded.salt,digest=excluded.digest",
+                       (manager["login"], manager["role"], salt, password_hash(password, salt)))
+            db.execute("DELETE FROM sessions WHERE login=?", (manager["login"],))
