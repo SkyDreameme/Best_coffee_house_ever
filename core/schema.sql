@@ -5,3 +5,27 @@ CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, login TEXT NOT NULL 
 CREATE TABLE IF NOT EXISTS cart(id INTEGER PRIMARY KEY, guest INTEGER NOT NULL REFERENCES guests, item INTEGER NOT NULL REFERENCES menu,
  options TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty BETWEEN 1 AND 5), UNIQUE(guest,item,options));
 CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, guest INTEGER NOT NULL REFERENCES guests, snapshot TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS order_flow(
+ order_id INTEGER PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE,
+ service_date TEXT NOT NULL, number INTEGER NOT NULL CHECK(number BETWEEN 1 AND 999),
+ slot TEXT NOT NULL, status TEXT NOT NULL, load REAL NOT NULL,
+ accepted_at TEXT NOT NULL, ready_at TEXT, issued_at TEXT, cancel_reason TEXT,
+ UNIQUE(service_date, number)
+);
+CREATE INDEX IF NOT EXISTS order_queue ON order_flow(service_date, slot, accepted_at);
+CREATE INDEX IF NOT EXISTS order_expiry ON order_flow(status, ready_at);
+CREATE INDEX IF NOT EXISTS orders_by_guest ON orders(guest, id);
+CREATE TABLE IF NOT EXISTS audit_log(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, actor TEXT NOT NULL,
+ action TEXT NOT NULL, entity_id INTEGER NOT NULL, changes TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS guest_events(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ guest INTEGER NOT NULL REFERENCES guests(id) ON DELETE CASCADE,
+ order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+ at TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL,
+ delivered_at INTEGER, retry_after INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS guest_events_delivery ON guest_events(delivered_at,retry_after,id);
+CREATE INDEX IF NOT EXISTS guest_events_cursor ON guest_events(guest,id);
+CREATE TABLE IF NOT EXISTS demo_loaded(name TEXT PRIMARY KEY);

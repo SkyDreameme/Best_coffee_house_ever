@@ -43,23 +43,39 @@ def password_hash(password, salt):
     return hashlib.scrypt(password.encode(), salt=salt, n=16384, r=8, p=1)
 
 
-def seed():
+def seed(reset=False):
+    from core.demo_orders import seed_orders
+
     users = demo("users")
-    manager = next(u for u in users["staff"] if u["role"] == "manager")
-    password = os.environ.get(manager["password_env"])
-    if not password:
+    if not os.environ.get("MANAGER_PASSWORD"):
         raise SystemExit("Задайте MANAGER_PASSWORD в .env")
     descriptions = json.loads((ROOT / "core/descriptions.json").read_text(encoding="utf8"))
     initialize()
     with transaction(True) as db:
+        if reset:
+            for table in ("guest_events", "orders", "cart", "sessions", "guests",
+                          "staff", "menu", "audit_log", "demo_loaded"):
+                db.execute(f"DELETE FROM {table}")
         for card in demo("menu"):
             card.setdefault("description", descriptions[str(card["id"])])
             db.execute("INSERT OR IGNORE INTO menu VALUES (?,?)", (card["id"], json.dumps(card)))
-        for guest in users["guests"]:
-            db.execute("INSERT OR IGNORE INTO guests(id,name) VALUES (?,?)", (guest["tg_id"], guest["name"]))
-        row = db.execute("SELECT * FROM staff WHERE login=?", (manager["login"],)).fetchone()
-        if not row or not secrets.compare_digest(password_hash(password, row["salt"]), row["digest"]):
+        if db.execute("INSERT OR IGNORE INTO demo_loaded VALUES ('guests')").rowcount:
+            for guest in users["guests"]:
+                db.execute("INSERT OR IGNORE INTO guests(id,name) VALUES (?,?)", (guest["tg_id"], guest["name"]))
+        for staff in users["staff"]:
+            password = os.environ.get(staff["password_env"])
+            if not password:
+                continue
+            row = db.execute("SELECT * FROM staff WHERE login=?", (staff["login"],)).fetchone()
+            if row and row["role"] == staff["role"] and secrets.compare_digest(
+                password_hash(password, row["salt"]), row["digest"]
+            ):
+                continue
             salt = secrets.token_bytes(16)
-            db.execute("INSERT INTO staff VALUES (?,?,?,?) ON CONFLICT(login) DO UPDATE SET salt=excluded.salt,digest=excluded.digest",
-                       (manager["login"], manager["role"], salt, password_hash(password, salt)))
-            db.execute("DELETE FROM sessions WHERE login=?", (manager["login"],))
+            db.execute(
+                """INSERT INTO staff VALUES (?,?,?,?) ON CONFLICT(login) DO UPDATE SET
+                   role=excluded.role, salt=excluded.salt,digest=excluded.digest""",
+                (staff["login"], staff["role"], salt, password_hash(password, salt)),
+            )
+            db.execute("DELETE FROM sessions WHERE login=?", (staff["login"],))
+        seed_orders(db)

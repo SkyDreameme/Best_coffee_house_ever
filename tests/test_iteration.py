@@ -17,7 +17,8 @@ class Iteration(unittest.TestCase):
         self.password = secrets.token_urlsafe()
         secret = secrets.token_urlsafe()
         self.enterContext(patch.dict(os.environ, DATABASE_PATH=str(Path(folder)/"test.db"),
-                                     MANAGER_PASSWORD=self.password, SECRET_KEY=secret))
+                                     MANAGER_PASSWORD=self.password, SECRET_KEY=secret,
+                                     BARISTA_PASSWORD="", BOT_TOKEN="", DEMO_TIME=""))
         seed()
         self.client = self.enterContext(TestClient(app))
         self.guest = {"X-Bot-Key": secret, "X-Guest-ID": "900000001"}
