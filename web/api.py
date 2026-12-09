@@ -1,25 +1,61 @@
+import asyncio
 import hashlib
 import json
 import os
 import secrets
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from datetime import date, time as wall_time, timedelta
+from decimal import Decimal
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
+from core import orders
+from core.reports import daily_summary, excel_csv
 from core.storage import demo, initialize, password_hash, transaction
+from core.telegram import delivery_worker
 
 
 @asynccontextmanager
 async def lifespan(app):
     initialize()
-    yield
+    stop = asyncio.Event()
+    workers = [asyncio.create_task(expiration_worker(stop))]
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    if token:
+        workers.append(asyncio.create_task(delivery_worker(stop, token)))
+    try:
+        yield
+    finally:
+        stop.set()
+        await asyncio.gather(*workers)
 
 
-app = FastAPI(title="Первый глоток · И1", lifespan=lifespan)
+def sweep_expired(at=None):
+    at = at or orders.now()
+    # Avoid acquiring the SQLite write lock on idle timer ticks.
+    cutoff = orders.timestamp(at - timedelta(minutes=orders.SETTINGS["ready_keep_min"]))
+    with transaction() as db:
+        due = db.execute(
+            "SELECT 1 FROM order_flow WHERE status=? AND ready_at<=? LIMIT 1", (orders.READY, cutoff)
+        ).fetchone()
+    if due:
+        with transaction(True) as db:
+            orders.expire_orders(db, at)
+
+
+async def expiration_worker(stop):
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=1)
+        except TimeoutError:
+            await asyncio.to_thread(sweep_expired)
+
+
+app = FastAPI(title="Первый глоток · И2", lifespan=lifespan)
 mods = demo("modifiers")
 
 
@@ -30,6 +66,24 @@ class Body(BaseModel):
 class Login(Body):
     login: str
     password: str
+
+
+class Checkout(Body):
+    slot: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    payment_success: bool
+
+
+class GuestProfile(Body):
+    name: str = Field(min_length=1, max_length=128)
+
+
+class StopList(Body):
+    in_stop_list: bool
+
+
+class StatusChange(Body):
+    status: str
+    reason: str | None = Field(default=None, max_length=300)
 
 
 class Consent(Body):
@@ -61,10 +115,17 @@ def guest(x_bot_key: Annotated[str, Header()], x_guest_id: Annotated[int, Header
     secret = os.environ.get("SECRET_KEY")
     if not secret or not secrets.compare_digest(x_bot_key.encode(), secret.encode()):
         raise HTTPException(403, "Требуется доверенный клиент бота")
-    with transaction() as db:
-        if not db.execute("SELECT 1 FROM guests WHERE id=?", (x_guest_id,)).fetchone():
-            raise HTTPException(404, "Гость не найден")
+    if not 0 < x_guest_id < 2**63:
+        raise HTTPException(404, "Гость не найден")
     return x_guest_id
+
+
+@contextmanager
+def guest_transaction(user, write=False):
+    with transaction(write) as db:
+        if not db.execute("SELECT 1 FROM guests WHERE id=?", (user,)).fetchone():
+            raise HTTPException(404, "Гость не найден")
+        yield db
 
 
 Guest = Annotated[int, Depends(guest)]
@@ -75,21 +136,48 @@ def token_hash(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def manager(auth: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
+def staff_member(auth: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
     if not auth:
         raise HTTPException(401, "Требуется вход")
     with transaction() as db:
-        row = db.execute("SELECT role FROM sessions JOIN staff USING(login) WHERE token=? AND expires>?",
+        row = db.execute("SELECT login, role FROM sessions JOIN staff USING(login) WHERE token=? AND expires>?",
                          (token_hash(auth.credentials), int(time.time()))).fetchone()
-    if not row or row["role"] != "manager":
+    if not row:
         raise HTTPException(403, "Нет доступа")
+    return dict(row)
+
+
+def manager(staff: Annotated[dict, Depends(staff_member)]):
+    if staff["role"] != "manager":
+        raise HTTPException(403, "Нет доступа")
+    return staff
+
+
+def barista(staff: Annotated[dict, Depends(staff_member)]):
+    if staff["role"] not in ("barista", "manager"):
+        raise HTTPException(403, "Нет доступа")
+    return staff
+
+
+Manager = Annotated[dict, Depends(manager)]
+Barista = Annotated[dict, Depends(barista)]
 
 
 @app.post("/manager/login")
-def login(body: Login):
+def manager_login(body: Login):
+    result = login(body, manager_only=True)
+    return {key: result[key] for key in ("access_token", "token_type")}
+
+
+@app.post("/staff/login")
+def staff_login(body: Login):
+    return login(body)
+
+
+def login(body, manager_only=False):
     with transaction(True) as db:
         row = db.execute("SELECT * FROM staff WHERE login=?", (body.login,)).fetchone()
-        if not row or row["role"] != "manager" or not secrets.compare_digest(
+        if not row or (manager_only and row["role"] != "manager") or not secrets.compare_digest(
             password_hash(body.password, row["salt"]), row["digest"]
         ):
             raise HTTPException(401, "Неверные учётные данные")
@@ -97,7 +185,7 @@ def login(body: Login):
         now = int(time.time())
         db.execute("DELETE FROM sessions WHERE expires<=?", (now,))
         db.execute("INSERT INTO sessions VALUES (?,?,?)", (token_hash(token), body.login, now + 3600))
-        return {"access_token": token, "token_type": "bearer"}
+        return {"access_token": token, "token_type": "bearer", "role": row["role"]}
 
 
 def card_by_id(db, item):
@@ -126,29 +214,43 @@ def get_card(item: int):
         return card_by_id(db, item)
 
 
-@app.patch("/manager/menu/{item}", dependencies=[Depends(manager)])
-def edit(item: int, body: Edit):
+@app.get("/manager/menu", dependencies=[Depends(manager)])
+def manager_menu():
+    return menu()
+
+
+def update_card(db, item, changes, actor):
+    before = card_by_id(db, item)
+    card = before | changes
+    if any(card["price_m"] + mods["size"][size] <= 0 for size in card["sizes"]):
+        raise HTTPException(422, "Цена каждого доступного размера должна быть положительной")
+    diff = {key: {"before": before[key], "after": value}
+            for key, value in changes.items() if before[key] != value}
+    if diff:
+        db.execute("UPDATE menu SET card=? WHERE id=?", (json.dumps(card), item))
+        orders.audit(db, orders.now(), actor, "menu.update", item, diff)
+    return card
+
+
+@app.patch("/manager/menu/{item}")
+def edit(item: int, body: Edit, staff: Manager):
     changes = body.model_dump(exclude_unset=True)
     if not changes or None in changes.values():
         raise HTTPException(422, "Передайте непустые поля")
     with transaction(True) as db:
-        card = card_by_id(db, item) | changes
-        if any(card["price_m"] + mods["size"][size] <= 0 for size in card["sizes"]):
-            raise HTTPException(422, "Цена каждого доступного размера должна быть положительной")
-        db.execute("UPDATE menu SET card=? WHERE id=?", (json.dumps(card), item))
-        return card
+        return update_card(db, item, changes, staff["login"])
 
 
 @app.get("/me/start")
 def start(user: Guest):
-    with transaction() as db:
+    with guest_transaction(user) as db:
         row = db.execute("SELECT name, consent FROM guests WHERE id=?", (user,)).fetchone()
         return {"guest_id": user, "name": row["name"], "consent": bool(row["consent"])}
 
 
 @app.put("/me/consent")
 def consent(body: Consent, user: Guest):
-    with transaction(True) as db:
+    with guest_transaction(user, write=True) as db:
         db.execute("UPDATE guests SET consent=? WHERE id=?", (body.accepted, user))
     return body
 
@@ -179,13 +281,13 @@ def basket(db, user):
 
 @app.get("/me/cart")
 def get_cart(user: Guest):
-    with transaction() as db:
+    with guest_transaction(user) as db:
         return basket(db, user)
 
 
 @app.post("/me/cart/lines")
 def add(body: Line, user: Guest):
-    with transaction(True) as db:
+    with guest_transaction(user, write=True) as db:
         card = card_by_id(db, body.item_id)
         if card["in_stop_list"]:
             raise HTTPException(409, "Позиция в стоп-листе")
@@ -203,7 +305,7 @@ def add(body: Line, user: Guest):
 
 @app.patch("/me/cart/lines/{line}")
 def change(line: int, body: Quantity, user: Guest):
-    with transaction(True) as db:
+    with guest_transaction(user, write=True) as db:
         current = db.execute("SELECT qty,item FROM cart WHERE id=? AND guest=?", (line, user)).fetchone()
         if not current:
             raise HTTPException(404, "Строка не найдена")
@@ -215,30 +317,223 @@ def change(line: int, body: Quantity, user: Guest):
 
 @app.delete("/me/cart/lines/{line}")
 def remove(line: int, user: Guest):
-    with transaction(True) as db:
+    with guest_transaction(user, write=True) as db:
         if not db.execute("DELETE FROM cart WHERE id=? AND guest=?", (line, user)).rowcount:
             raise HTTPException(404, "Строка не найдена")
         return basket(db, user)
 
 
 @app.post("/me/orders", status_code=201)
-def checkout(user: Guest):
-    with transaction(True) as db:
+def checkout(user: Guest, body: Checkout | None = None):
+    with guest_transaction(user, write=True) as db:
         if not db.execute("SELECT consent FROM guests WHERE id=?", (user,)).fetchone()[0]:
             raise HTTPException(403, "Требуется согласие")
         snapshot = basket(db, user)
         if not snapshot["lines"] or any(line["in_stop_list"] for line in snapshot["lines"]):
             raise HTTPException(409, "Корзина пуста или содержит недоступную позицию")
-        snapshot["status"] = "Демо"
-        order = db.execute("INSERT INTO orders(guest,snapshot) VALUES (?,?)", (user, json.dumps(snapshot))).lastrowid
+
+        if body is None:
+            snapshot["status"] = "Демо"
+            order_id = db.execute(
+                "INSERT INTO orders(guest,snapshot) VALUES (?,?)", (user, json.dumps(snapshot))
+            ).lastrowid
+        else:
+            order_id = place_preorder(db, user, snapshot, body, orders.now())
         db.execute("DELETE FROM cart WHERE guest=?", (user,))
-        return {"id": order, **snapshot}
+        return orders.order_view(orders.get_order(db, order_id))
+
+
+def place_preorder(db, user, snapshot, body, at):
+    settings = orders.SETTINGS
+    day = at.date().isoformat()
+    slot = orders.slot_start(day, body.slot)
+    earliest = at + timedelta(minutes=settings["min_lead_min"])
+    if (at.weekday() >= 5 or at.time() < wall_time.fromisoformat(settings["order_from"])
+            or slot < earliest or slot not in orders.slot_window(at.date())):
+        raise HTTPException(409, "Слот недоступен для предзаказа")
+    shot_load = Decimal(str(mods["extra_shot"]["load"]))
+    load = Decimal(0)
+    for line in snapshot["lines"]:
+        card = card_by_id(db, line["item_id"])
+        unit_load = Decimal(str(card["load"])) + line["extra_shot"] * shot_load
+        line["unit_load"] = float(unit_load)
+        load += unit_load * line["qty"]
+    limit = orders.capacity()
+    if load > limit:
+        raise HTTPException(409, "Уменьшите корзину: заказ превышает лимит слота")
+    if orders.slot_load(db, day, body.slot) + load > limit:
+        raise HTTPException(409, "В слоте недостаточно места")
+    if not body.payment_success:
+        raise HTTPException(409, "Оплата отклонена. Корзина сохранена")
+    number = db.execute(
+        "SELECT COALESCE(MAX(number), 0) + 1 FROM order_flow WHERE service_date=?", (day,)
+    ).fetchone()[0]
+    if number > 999:
+        raise HTTPException(409, "Достигнут предел номеров заказов на сегодня")
+    order_id = orders.save_order(
+        db, user, snapshot, day, number, body.slot, orders.ACCEPTED, float(load), orders.timestamp(at)
+    )
+    orders.audit(db, at, "system", "order.status", order_id, {"before": None, "after": orders.ACCEPTED})
+    return order_id
+
+
+@app.put("/me/profile")
+def save_profile(body: GuestProfile, user: Guest):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(422, "Передайте имя из Telegram")
+    with transaction(True) as db:
+        row = db.execute(
+            """INSERT INTO guests(id,name) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name
+               RETURNING consent""",
+            (user, name),
+        ).fetchone()
+        return {"guest_id": user, "name": name, "consent": bool(row["consent"])}
+
+
+@app.get("/me/orders")
+def order_history(user: Guest):
+    at = orders.now()
+    sweep_expired(at)
+    with guest_transaction(user) as db:
+        rows = db.execute(
+            orders.ORDER_SELECT + """
+            WHERE orders.guest=? AND (order_flow.service_date BETWEEN ? AND ?
+                  OR order_flow.status IN (?,?,?) OR order_flow.order_id IS NULL)
+            ORDER BY order_flow.service_date DESC, order_flow.accepted_at DESC, orders.id DESC
+            """,
+            (user, (at.date() - timedelta(days=29)).isoformat(), at.date().isoformat(), *orders.NEXT_STATUS),
+        )
+        return [orders.order_view(row) for row in rows]
 
 
 @app.get("/me/orders/{order}")
 def get_order(order: int, user: Guest):
-    with transaction() as db:
-        row = db.execute("SELECT snapshot FROM orders WHERE id=? AND guest=?", (order, user)).fetchone()
-        if not row:
+    sweep_expired()
+    with guest_transaction(user) as db:
+        row = orders.get_order(db, order)
+        if not row or row["guest"] != user:
             raise HTTPException(404, "Заказ не найден")
-        return {"id": order, **json.loads(row["snapshot"])}
+        return orders.order_view(row)
+
+
+@app.get("/me/notifications")
+def guest_notifications(user: Guest, after: Annotated[int, Query(ge=0)] = 0):
+    sweep_expired()
+    with guest_transaction(user) as db:
+        return [dict(row) for row in db.execute(
+            """SELECT id,order_id,at,kind,message FROM guest_events WHERE guest=? AND id>?
+               ORDER BY id LIMIT 100""",
+            (user, after),
+        )]
+
+
+@app.delete("/me/data", status_code=204)
+def delete_guest_data(user: Guest):
+    with guest_transaction(user, write=True) as db:
+        db.execute(
+            "INSERT OR IGNORE INTO guests(id,name) VALUES (?,?)", (orders.ANONYMOUS_GUEST, "Обезличено")
+        )
+        db.execute("DELETE FROM cart WHERE guest=?", (user,))
+        db.execute("UPDATE order_flow SET cancel_reason=NULL WHERE order_id IN (SELECT id FROM orders WHERE guest=?)",
+                   (user,))
+        db.execute("UPDATE orders SET guest=? WHERE guest=?", (orders.ANONYMOUS_GUEST, user))
+        db.execute("DELETE FROM guests WHERE id=?", (user,))
+
+
+@app.get("/barista/orders", dependencies=[Depends(barista)])
+def barista_orders(day: Annotated[date | None, Query(alias="date")] = None,
+                   q: Annotated[str, Query(max_length=128)] = ""):
+    at = orders.now()
+    sweep_expired(at)
+    day = day or at.date()
+    query = q.strip().removeprefix("№").strip().casefold()
+    number = int(query) if query.isdecimal() else None
+    with transaction() as db:
+        stopped = {row["id"] for row in db.execute(
+            "SELECT id FROM menu WHERE json_extract(card,'$.in_stop_list')=1"
+        )}
+        rows = db.execute(
+            orders.ORDER_SELECT + """
+            WHERE order_flow.service_date=? ORDER BY order_flow.slot, order_flow.accepted_at, orders.id
+            """,
+            (day.isoformat(),),
+        )
+        queue = []
+        for row in rows:
+            if query and row["number"] != number and query not in row["guest_name"].casefold():
+                continue
+            order = orders.order_view(row)
+            active = row["status"] in orders.NEXT_STATUS
+            until_slot = orders.slot_start(day, row["slot"]) - at
+            order.update(
+                guest_name=row["guest_name"],
+                stop_list_items=sorted({line["item_id"] for line in order["lines"] if active and line["item_id"] in stopped}),
+                due_soon=active and timedelta(0) <= until_slot <= timedelta(minutes=5),
+            )
+            queue.append(order)
+        return queue
+
+
+@app.patch("/barista/orders/{order}/status")
+def change_status(order: int, body: StatusChange, staff: Barista):
+    at = orders.now()
+    sweep_expired(at)
+    with transaction(True) as db:
+        row = orders.get_order(db, order)
+        if not row or row["service_date"] is None:
+            raise HTTPException(404, "Предзаказ не найден")
+        reason = None
+        if body.status == orders.CANCELLED_BY_BAR and row["status"] in orders.NEXT_STATUS:
+            reason = (body.reason or "").strip()
+            if not reason:
+                raise HTTPException(422, "Укажите причину отмены")
+        elif orders.NEXT_STATUS.get(row["status"]) != body.status:
+            raise HTTPException(409, "Недопустимый переход статуса")
+        last_status_at = row["ready_at"] or row["accepted_at"]
+        if orders.timestamp(at) < last_status_at:
+            raise HTTPException(409, "Демо-время раньше последней отметки заказа")
+        if body.status == orders.READY:
+            earliest = orders.slot_start(row["service_date"], row["slot"]) - timedelta(minutes=3)
+            if at < earliest:
+                raise HTTPException(409, "Заказ можно отметить готовым за три минуты до слота")
+        orders.set_status(db, row, body.status, staff["login"], at, reason=reason)
+        return orders.order_view(orders.get_order(db, order))
+
+
+@app.patch("/barista/stop-list/{item}")
+def stop_list(item: int, body: StopList, staff: Barista):
+    with transaction(True) as db:
+        return update_card(db, item, body.model_dump(), staff["login"])
+
+
+def report_for(day):
+    at = orders.now()
+    sweep_expired(at)
+    with transaction() as db:
+        return daily_summary(db, day or at.date())
+
+
+@app.get("/manager/summary", dependencies=[Depends(manager)])
+def summary(day: Annotated[date | None, Query(alias="date")] = None):
+    return report_for(day)
+
+
+@app.get("/manager/summary.csv", dependencies=[Depends(manager)])
+def summary_csv(day: Annotated[date | None, Query(alias="date")] = None):
+    summary = report_for(day)
+    return Response(
+        content=excel_csv(summary), media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="orders-{summary["date"]}.csv"'},
+    )
+
+
+@app.get("/manager/audit", dependencies=[Depends(manager)])
+def audit_log(after: Annotated[int | None, Query(ge=0)] = None,
+              limit: Annotated[int, Query(ge=1, le=500)] = 100):
+    with transaction() as db:
+        if after is None:
+            rows = db.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,))
+        else:
+            rows = db.execute("SELECT * FROM audit_log WHERE id>? ORDER BY id LIMIT ?", (after, limit))
+        return [dict(row) | {"changes": json.loads(row["changes"])} for row in rows]
