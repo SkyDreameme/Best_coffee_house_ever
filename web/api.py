@@ -36,15 +36,21 @@ async def lifespan(app):
 
 def sweep_expired(at=None):
     at = at or orders.now()
-    # Avoid acquiring the SQLite write lock on idle timer ticks.
     cutoff = orders.timestamp(at - timedelta(minutes=orders.SETTINGS["ready_keep_min"]))
     with transaction() as db:
         due = db.execute(
             "SELECT 1 FROM order_flow WHERE status=? AND ready_at<=? LIMIT 1", (orders.READY, cutoff)
         ).fetchone()
-    if due:
+        pending = db.execute(
+            "SELECT 1 FROM order_flow WHERE status=? AND service_date=? LIMIT 1",
+            (orders.ACCEPTED, at.date().isoformat()),
+        ).fetchone()
+    if due or pending:
         with transaction(True) as db:
-            orders.expire_orders(db, at)
+            if due:
+                orders.expire_orders(db, at)
+            if pending:
+                orders.process_scheduled_events(db, at)
 
 
 async def expiration_worker(stop):
@@ -71,6 +77,10 @@ class Login(Body):
 class Checkout(Body):
     slot: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
     payment_success: bool
+
+
+class RescheduleSlot(Body):
+    slot: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
 
 
 class GuestProfile(Body):
@@ -109,6 +119,23 @@ class Edit(Body):
     allergens: list[str] | None = None
     load: float | None = Field(None, gt=0)
     in_stop_list: bool | None = None
+
+
+class SlotConfigPatch(Body):
+    window_start: str | None = Field(None, pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    window_end: str | None = Field(None, pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    step_min: int | None = Field(None, ge=1, le=60)
+    slot_capacity: float | None = Field(None, gt=0)
+    preorder_share: float | None = Field(None, gt=0, le=1)
+
+
+class CloseSlots(Body):
+    start_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    end_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    start_slot: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    end_slot: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    reason: str = Field(min_length=1, max_length=300)
+    immediate_cancel: bool = True
 
 
 def guest(x_bot_key: Annotated[str, Header()], x_guest_id: Annotated[int, Header()]):
@@ -202,10 +229,15 @@ def categories():
 
 
 @app.get("/menu")
-def menu(category: str | None = None):
+def menu(category: str | None = None, exclude_allergen: str | None = None):
     with transaction() as db:
         cards = [json.loads(r[0]) for r in db.execute("SELECT card FROM menu ORDER BY id")]
-        return [c for c in cards if category is None or c["category"] == category]
+        if category is not None:
+            cards = [c for c in cards if c["category"] == category]
+        if exclude_allergen:
+            needle = exclude_allergen.strip().casefold()
+            cards = [c for c in cards if all(a.casefold() != needle for a in c.get("allergens", []))]
+        return cards
 
 
 @app.get("/menu/{item}")
@@ -240,6 +272,169 @@ def edit(item: int, body: Edit, staff: Manager):
     with transaction(True) as db:
         return update_card(db, item, changes, staff["login"])
 
+
+# ---------------------------------------------------------------------------
+# Slots configuration  (M-02, M-03, M-04, G-11 — Backend A)
+# ---------------------------------------------------------------------------
+
+@app.get("/manager/slots", dependencies=[Depends(manager)])
+def get_slots_config():
+    """Текущие настройки окна слотов (AC-14)."""
+    with transaction() as db:
+        row = db.execute("SELECT * FROM slot_config WHERE id=1").fetchone()
+        if not row:
+            raise HTTPException(500, "Конфигурация слотов не найдена")
+        config = dict(row)
+        config["preorder_limit"] = round(config["slot_capacity"] * config["preorder_share"], 4)
+        return config
+
+
+@app.patch("/manager/slots")
+def patch_slots_config(body: SlotConfigPatch, staff: Manager):
+    """Изменить настройки окна слотов (AC-14)."""
+    changes = body.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(422, "Передайте хотя бы одно поле")
+
+    with transaction(True) as db:
+        row = db.execute("SELECT * FROM slot_config WHERE id=1").fetchone()
+        if not row:
+            raise HTTPException(500, "Конфигурация слотов не найдена")
+        before = dict(row)
+
+        new_capacity = changes.get("slot_capacity", before["slot_capacity"])
+        new_share = changes.get("preorder_share", before["preorder_share"])
+        new_limit = Decimal(str(new_capacity)) * Decimal(str(new_share))
+
+        new_start = changes.get("window_start", before["window_start"])
+        new_end = changes.get("window_end", before["window_end"])
+        if new_start >= new_end:
+            raise HTTPException(422, "window_start должен быть раньше window_end")
+
+        at = orders.now()
+        day = at.date().isoformat()
+        slots_today = db.execute(
+            "SELECT slot, SUM(load) as total FROM order_flow "
+            "WHERE service_date=? AND status NOT IN (?,?) GROUP BY slot",
+            (day, *orders.CANCELLED),
+        ).fetchall()
+        # Разрешаем уменьшить лимит даже если текущая загрузка слота выше нового лимита:
+        # существующие заказы остаются, но новые заказы в этот слот не пройдут (AC-14).
+
+        set_parts = ", ".join(f"{k}=?" for k in changes)
+        db.execute(f"UPDATE slot_config SET {set_parts} WHERE id=1", list(changes.values()))
+
+        diff = {k: {"before": before[k], "after": v} for k, v in changes.items() if before[k] != v}
+        if diff:
+            orders.audit(db, at, staff["login"], "slot_config.update", 1, diff)
+
+        updated = db.execute("SELECT * FROM slot_config WHERE id=1").fetchone()
+        result = dict(updated)
+        result["preorder_limit"] = round(result["slot_capacity"] * result["preorder_share"], 4)
+        return result
+
+
+@app.post("/manager/slots/close")
+def close_slots(body: CloseSlots, staff: Manager):
+    """Закрыть диапазон слотов, уведомить гостей и предложить альтернативы (AC-22, BR-14)."""
+    if body.start_date > body.end_date:
+        raise HTTPException(422, "start_date должна быть не позже end_date")
+    if body.start_slot > body.end_slot:
+        raise HTTPException(422, "start_slot должен быть не позже end_slot")
+
+    at = orders.now()
+    stamp = orders.timestamp(at)
+    cancelled_orders = []
+
+    with transaction(True) as db:
+        config = orders.get_slot_config(db)
+        cur_day = date.fromisoformat(body.start_date)
+        last_day = date.fromisoformat(body.end_date)
+        while cur_day <= last_day:
+            for dt in orders.slot_window(cur_day, config, db):
+                s = dt.strftime("%H:%M")
+                if body.start_slot <= s <= body.end_slot:
+                    db.execute(
+                        "INSERT OR REPLACE INTO closed_slots(service_date, slot, reason) VALUES (?,?,?)",
+                        (cur_day.isoformat(), s, body.reason),
+                    )
+            cur_day += timedelta(days=1)
+
+        rows = db.execute(
+            orders.ORDER_SELECT + """
+            WHERE order_flow.status=?
+              AND order_flow.service_date >= ?
+              AND order_flow.service_date <= ?
+              AND order_flow.slot >= ?
+              AND order_flow.slot <= ?
+            """,
+            (orders.ACCEPTED, body.start_date, body.end_date, body.start_slot, body.end_slot),
+        ).fetchall()
+
+        for row in rows:
+            cancel_reason = body.reason
+            alternatives = orders.available_slots(db, row["service_date"], row["load"], at, config)
+            alt_text = f" Доступные слоты: {', '.join(alternatives[:5])}." if alternatives else ""
+            if body.immediate_cancel:
+                db.execute(
+                    "UPDATE order_flow SET status=?, cancel_reason=? WHERE order_id=?",
+                    (orders.CANCELLED_BY_BAR, cancel_reason, row["id"]),
+                )
+                orders.audit(db, at, staff["login"], "order.status", row["id"],
+                             {"before": row["status"], "after": orders.CANCELLED_BY_BAR,
+                              "reason": cancel_reason})
+                number = f'{row["number"]:03d}'
+                message = (
+                    f"Заказ № {number} на слот {row['slot']} отменён. "
+                    f"Причина: {cancel_reason}. "
+                    f"Возврат выполнен (заглушка). "
+                    f"Пожалуйста, выберите другое время.{alt_text}"
+                )
+                if row["guest"] != orders.ANONYMOUS_GUEST:
+                    db.execute(
+                        "INSERT INTO guest_events(guest,order_id,at,kind,message) VALUES (?,?,?,?,?)",
+                        (row["guest"], row["id"], stamp, "order.cancelled", message),
+                    )
+            else:
+                db.execute(
+                    "UPDATE order_flow SET slot_closed_at=?, cancel_reason=? WHERE order_id=?",
+                    (stamp, cancel_reason, row["id"]),
+                )
+                number = f'{row["number"]:03d}'
+                message = (
+                    f"Слот {row['slot']} для заказа № {number} закрыт ({cancel_reason}). "
+                    f"Выберите другой слот, иначе заказ будет отменён за 5 минут до времени выдачи.{alt_text}"
+                )
+                if row["guest"] != orders.ANONYMOUS_GUEST:
+                    db.execute(
+                        "INSERT INTO guest_events(guest,order_id,at,kind,message) VALUES (?,?,?,?,?)",
+                        (row["guest"], row["id"], stamp, "slot.closed", message),
+                    )
+
+            cancelled_orders.append({
+                "order_id": row["id"],
+                "number": f'{row["number"]:03d}',
+                "guest_name": row["guest_name"],
+                "slot": row["slot"],
+                "date": row["service_date"],
+                "alternatives": alternatives,
+            })
+
+        orders.audit(db, at, staff["login"], "slot.close", 0, {
+            "start_date": body.start_date,
+            "end_date": body.end_date,
+            "start_slot": body.start_slot,
+            "end_slot": body.end_slot,
+            "reason": body.reason,
+            "cancelled_count": len(cancelled_orders),
+        })
+
+    return {"cancelled": cancelled_orders, "count": len(cancelled_orders)}
+
+
+# ---------------------------------------------------------------------------
+# Guest endpoints
+# ---------------------------------------------------------------------------
 
 @app.get("/me/start")
 def start(user: Guest):
@@ -277,6 +472,23 @@ def basket(db, user):
     if count > 5:
         raise HTTPException(409, "В корзине допускается до пяти единиц")
     return dict(lines=lines, quantity=count, total_rub=sum(line["subtotal"] for line in lines))
+
+
+@app.get("/me/slots")
+def guest_slots(user: Guest):
+    at = orders.now()
+    with guest_transaction(user) as db:
+        config = orders.get_slot_config(db)
+        cart = basket(db, user)
+        shot_load = Decimal(str(mods["extra_shot"]["load"]))
+        load = Decimal(0)
+        for line in cart["lines"]:
+            card = card_by_id(db, line["item_id"])
+            load += (Decimal(str(card["load"])) + line["extra_shot"] * shot_load) * line["qty"]
+        return {
+            "date": at.date().isoformat(),
+            "slots": orders.available_slots(db, at.date(), load, at, config),
+        }
 
 
 @app.get("/me/cart")
@@ -344,12 +556,15 @@ def checkout(user: Guest, body: Checkout | None = None):
 
 
 def place_preorder(db, user, snapshot, body, at):
-    settings = orders.SETTINGS
+    config = orders.get_slot_config(db)
     day = at.date().isoformat()
     slot = orders.slot_start(day, body.slot)
-    earliest = at + timedelta(minutes=settings["min_lead_min"])
-    if (at.weekday() >= 5 or at.time() < wall_time.fromisoformat(settings["order_from"])
-            or slot < earliest or slot not in orders.slot_window(at.date())):
+    earliest = at + timedelta(minutes=config["min_lead_min"])
+    if (at.weekday() >= 5
+            or at.time() < wall_time.fromisoformat(config["order_from"])
+            or slot < earliest
+            or orders.is_slot_closed(db, day, body.slot)
+            or slot not in orders.slot_window(at.date(), config, db)):
         raise HTTPException(409, "Слот недоступен для предзаказа")
     shot_load = Decimal(str(mods["extra_shot"]["load"]))
     load = Decimal(0)
@@ -358,7 +573,7 @@ def place_preorder(db, user, snapshot, body, at):
         unit_load = Decimal(str(card["load"])) + line["extra_shot"] * shot_load
         line["unit_load"] = float(unit_load)
         load += unit_load * line["qty"]
-    limit = orders.capacity()
+    limit = Decimal(str(config["slot_capacity"])) * Decimal(str(config["preorder_share"]))
     if load > limit:
         raise HTTPException(409, "Уменьшите корзину: заказ превышает лимит слота")
     if orders.slot_load(db, day, body.slot) + load > limit:
@@ -375,6 +590,81 @@ def place_preorder(db, user, snapshot, body, at):
     )
     orders.audit(db, at, "system", "order.status", order_id, {"before": None, "after": orders.ACCEPTED})
     return order_id
+
+
+@app.post("/me/orders/{order}/cancel")
+def guest_cancel_order(order: int, user: Guest):
+    at = orders.now()
+    sweep_expired(at)
+    with guest_transaction(user, write=True) as db:
+        row = orders.get_order(db, order)
+        if not row or row["guest"] != user or row["service_date"] is None:
+            raise HTTPException(404, "Предзаказ не найден")
+        if row["status"] != orders.ACCEPTED:
+            raise HTTPException(409, "Заказ уже нельзя отменить")
+        config = orders.get_slot_config(db)
+        deadline = orders.slot_start(row["service_date"], row["slot"]) - timedelta(minutes=config["cancel_before_min"])
+        if at > deadline:
+            raise HTTPException(409, "Срок отмены заказа истёк (менее 5 минут до слота)")
+        orders.set_status(db, row, orders.CANCELLED_BY_GUEST, f"guest:{user}", at, reason="Отменён гостем")
+        return orders.order_view(orders.get_order(db, order))
+
+
+@app.post("/me/orders/{order}/reschedule")
+def guest_reschedule_order(order: int, body: RescheduleSlot, user: Guest):
+    at = orders.now()
+    sweep_expired(at)
+    with guest_transaction(user, write=True) as db:
+        row = orders.get_order(db, order)
+        if not row or row["guest"] != user or row["service_date"] is None:
+            raise HTTPException(404, "Предзаказ не найден")
+        if row["status"] != orders.ACCEPTED:
+            raise HTTPException(409, "Перенести можно только принятый заказ")
+        config = orders.get_slot_config(db)
+        day = row["service_date"]
+        target = orders.slot_start(day, body.slot)
+        earliest = at + timedelta(minutes=config["min_lead_min"])
+        if (target < earliest
+                or orders.is_slot_closed(db, day, body.slot)
+                or target not in orders.slot_window(date.fromisoformat(day), config, db)):
+            raise HTTPException(409, "Выбранный слот недоступен")
+        limit = Decimal(str(config["slot_capacity"])) * Decimal(str(config["preorder_share"]))
+        if orders.slot_load(db, day, body.slot) + Decimal(str(row["load"])) > limit:
+            raise HTTPException(409, "В выбранном слоте недостаточно места")
+        old_slot = row["slot"]
+        db.execute(
+            "UPDATE order_flow SET slot=?, slot_closed_at=NULL, cancel_reason=NULL WHERE order_id=?",
+            (body.slot, order),
+        )
+        orders.audit(db, at, f"guest:{user}", "order.reschedule", order, {"before": old_slot, "after": body.slot})
+        return orders.order_view(orders.get_order(db, order))
+
+
+@app.post("/me/orders/{order}/repeat")
+def repeat_order(order: int, user: Guest):
+    with guest_transaction(user, write=True) as db:
+        row = orders.get_order(db, order)
+        if not row or row["guest"] != user:
+            raise HTTPException(404, "Заказ не найден")
+        snapshot = json.loads(row["snapshot"])
+        db.execute("DELETE FROM cart WHERE guest=?", (user,))
+        for line in snapshot["lines"]:
+            card = card_by_id(db, line["item_id"])
+            if card["in_stop_list"]:
+                raise HTTPException(409, f"Позиция «{card['name']}» в стоп-листе")
+            opts = {
+                "size": line["size"],
+                "milk": line["milk"],
+                "syrup": line["syrup"],
+                "extra_shot": line["extra_shot"],
+            }
+            unit_price(card, opts)
+            db.execute(
+                "INSERT INTO cart(guest,item,options,qty) VALUES (?,?,?,?) "
+                "ON CONFLICT(guest,item,options) DO UPDATE SET qty=qty+excluded.qty",
+                (user, line["item_id"], json.dumps(opts), line["qty"]),
+            )
+        return basket(db, user)
 
 
 @app.put("/me/profile")
@@ -441,6 +731,10 @@ def delete_guest_data(user: Guest):
         db.execute("DELETE FROM guests WHERE id=?", (user,))
 
 
+# ---------------------------------------------------------------------------
+# Barista endpoints
+# ---------------------------------------------------------------------------
+
 @app.get("/barista/orders", dependencies=[Depends(barista)])
 def barista_orders(day: Annotated[date | None, Query(alias="date")] = None,
                    q: Annotated[str, Query(max_length=128)] = ""):
@@ -506,6 +800,10 @@ def stop_list(item: int, body: StopList, staff: Barista):
     with transaction(True) as db:
         return update_card(db, item, body.model_dump(), staff["login"])
 
+
+# ---------------------------------------------------------------------------
+# Manager summary / audit
+# ---------------------------------------------------------------------------
 
 def report_for(day):
     at = orders.now()
