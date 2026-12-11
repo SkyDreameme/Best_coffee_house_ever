@@ -42,12 +42,31 @@ def timestamp(value):
     return value.isoformat(timespec="seconds")
 
 
-def slot_window(day):
-    slot = datetime.combine(day, time.fromisoformat(SETTINGS["window_start"]), ZONE)
-    end = datetime.combine(day, time.fromisoformat(SETTINGS["window_end"]), ZONE)
+def get_slot_config(db=None):
+    """Получить текущую конфигурацию слотов из БД или демо."""
+    if db is not None:
+        row = db.execute("SELECT * FROM slot_config WHERE id=1").fetchone()
+        if row:
+            return dict(row)
+    return demo("settings")
+
+
+def capacity(db=None):
+    """Максимальная нагрузка для предзаказов в слоте."""
+    config = get_slot_config(db)
+    return Decimal(str(config["slot_capacity"])) * Decimal(str(config["preorder_share"]))
+
+
+def slot_window(day, config=None, db=None):
+    """Генератор доступных слотов для дня."""
+    config = config or get_slot_config(db)
+    if config.get("is_closed"):
+        return
+    slot = datetime.combine(day, time.fromisoformat(config["window_start"]), ZONE)
+    end = datetime.combine(day, time.fromisoformat(config["window_end"]), ZONE)
     while slot <= end:
         yield slot
-        slot += timedelta(minutes=SETTINGS["step_min"])
+        slot += timedelta(minutes=config["step_min"])
 
 
 def slot_start(day, slot):
@@ -91,10 +110,6 @@ def get_order(db, order_id):
     return db.execute(ORDER_SELECT + " WHERE orders.id=?", (order_id,)).fetchone()
 
 
-def capacity():
-    return Decimal(str(SETTINGS["slot_capacity"])) * Decimal(str(SETTINGS["preorder_share"]))
-
-
 def slot_load(db, day, slot):
     loads = db.execute(
         "SELECT load FROM order_flow WHERE service_date=? AND slot=? AND status NOT IN (?,?)",
@@ -103,11 +118,42 @@ def slot_load(db, day, slot):
     return sum((Decimal(str(row["load"])) for row in loads), Decimal(0))
 
 
+def is_slot_closed(db, day, slot):
+    return db.execute(
+        "SELECT 1 FROM closed_slots WHERE service_date=? AND slot=?", (day, slot)
+    ).fetchone() is not None
+
+
+def available_slots(db, day, order_load, at=None, config=None):
+    at = at or now()
+    config = config or get_slot_config(db)
+    day_str = day.isoformat() if hasattr(day, "isoformat") else str(day)
+    day_obj = day if hasattr(day, "year") else datetime.fromisoformat(day_str).date()
+    if day_obj.weekday() >= 5 or at.time() < time.fromisoformat(config["order_from"]):
+        return []
+    earliest = at + timedelta(minutes=config["min_lead_min"])
+    limit = Decimal(str(config["slot_capacity"])) * Decimal(str(config["preorder_share"]))
+    order_load = Decimal(str(order_load))
+    if order_load > limit:
+        return []
+    result = []
+    for dt in slot_window(day_obj, config, db):
+        if dt < earliest:
+            continue
+        s = dt.strftime("%H:%M")
+        if is_slot_closed(db, day_str, s):
+            continue
+        if slot_load(db, day_str, s) + order_load <= limit:
+            result.append(s)
+    return result
+
+
 def set_status(db, row, status, actor, at, reason=None):
     stamp = timestamp(at)
     db.execute(
         """UPDATE order_flow SET status=?, cancel_reason=?,
-           ready_at=COALESCE(?, ready_at), issued_at=COALESCE(?, issued_at) WHERE order_id=?""",
+           ready_at=COALESCE(?, ready_at), issued_at=COALESCE(?, issued_at),
+           slot_closed_at=NULL WHERE order_id=?""",
         (status, reason, stamp if status == READY else None, stamp if status == ISSUED else None, row["id"]),
     )
     audit(db, at, actor, "order.status", row["id"], {"before": row["status"], "after": status})
@@ -126,7 +172,8 @@ def set_status(db, row, status, actor, at, reason=None):
 
 
 def expire_orders(db, at):
-    keep = timedelta(minutes=SETTINGS["ready_keep_min"])
+    config = get_slot_config(db)
+    keep = timedelta(minutes=config["ready_keep_min"])
     rows = db.execute(
         ORDER_SELECT + " WHERE order_flow.status=? AND order_flow.ready_at<=?",
         (READY, timestamp(at - keep)),
@@ -134,3 +181,32 @@ def expire_orders(db, at):
     for row in rows:
         expired_at = datetime.fromisoformat(row["ready_at"]) + keep
         set_status(db, row, EXPIRED, "system", expired_at)
+
+
+def process_scheduled_events(db, at):
+    """Обрабатывает автоотмену по закрытым слотам (BR-14) и напоминания за 5 минут (FR-G12)."""
+    config = get_slot_config(db)
+    cancel_lead = timedelta(minutes=config["cancel_before_min"])
+    day_str = at.date().isoformat()
+    rows = db.execute(
+        ORDER_SELECT + " WHERE order_flow.status=? AND order_flow.service_date=?",
+        (ACCEPTED, day_str),
+    ).fetchall()
+    for row in rows:
+        start_dt = slot_start(row["service_date"], row["slot"])
+        # BR-14: если слот закрыт, а гость не перенёс заказ, за 5 минут до слота отменяем автоматически
+        if row["slot_closed_at"] and at >= start_dt - cancel_lead:
+            reason = row["cancel_reason"] or "Слот закрыт, альтернатива не выбрана"
+            set_status(db, row, CANCELLED_BY_BAR, "system", at, reason=reason)
+            continue
+        # FR-G12: напоминание за 5 минут до начала слота
+        if not row["reminded_at"] and not row["slot_closed_at"] and (start_dt - cancel_lead) <= at < start_dt:
+            stamp = timestamp(at)
+            db.execute("UPDATE order_flow SET reminded_at=? WHERE order_id=?", (stamp, row["id"]))
+            if row["guest"] != ANONYMOUS_GUEST:
+                number = f'{row["number"]:03d}'
+                db.execute(
+                    "INSERT INTO guest_events(guest,order_id,at,kind,message) VALUES (?,?,?,?,?)",
+                    (row["guest"], row["id"], stamp, "order.reminder",
+                     f"Напоминание: ваш заказ № {number} запланирован на слот {row['slot']}."),
+                )
