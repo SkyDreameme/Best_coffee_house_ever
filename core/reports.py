@@ -36,9 +36,9 @@ def daily_summary(db, day):
     total = len(rows)
     cancelled = sum(statuses[status] for status in CANCELLED)
     expired = statuses[EXPIRED]
-    limit = capacity()
+    limit = capacity(db)
     slots = []
-    for value in slot_window(day):
+    for value in slot_window(day, db=db):
         slot = value.strftime("%H:%M")
         slots.append(dict(slot=slot, order_count=counts[slot], load=float(loads[slot]), capacity=float(limit)))
     top = sorted(quantities, key=lambda item: (-quantities[item], item))[:5]
