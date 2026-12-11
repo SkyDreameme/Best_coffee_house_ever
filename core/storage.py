@@ -20,15 +20,26 @@ def demo(name):
 def transaction(write=False):
     path = Path(os.environ.get("DATABASE_PATH") or "data/app.db")
     path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=10)
+    db = sqlite3.connect(path, timeout=30)
     db.row_factory = sqlite3.Row
     try:
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA busy_timeout=30000")
         db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         yield db
         db.commit()
+    except BaseException:
+        if db.in_transaction:
+            db.rollback()
+        raise
     finally:
         db.close()
+
+
+def _ensure_column(db, table, column, ddl):
+    cols = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+    if column not in cols:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
 
 def initialize():
@@ -37,6 +48,8 @@ def initialize():
         for statement in statements:
             if statement.strip():
                 db.execute(statement)
+        _ensure_column(db, "order_flow", "slot_closed_at", "TEXT")
+        _ensure_column(db, "order_flow", "reminded_at", "TEXT")
 
 
 def password_hash(password, salt):
@@ -53,9 +66,16 @@ def seed(reset=False):
     initialize()
     with transaction(True) as db:
         if reset:
-            for table in ("guest_events", "orders", "cart", "sessions", "guests",
-                          "staff", "menu", "audit_log", "demo_loaded"):
+            for table in ("guest_events", "order_flow", "orders", "cart", "sessions", "guests",
+                          "staff", "menu", "audit_log", "demo_loaded", "slot_config", "closed_slots"):
                 db.execute(f"DELETE FROM {table}")
+        settings = demo("settings")
+        db.execute(
+            """INSERT OR IGNORE INTO slot_config(id,window_start,window_end,step_min,slot_capacity,preorder_share)
+               VALUES (1,?,?,?,?,?)""",
+            (settings["window_start"], settings["window_end"], settings["step_min"],
+             settings["slot_capacity"], settings["preorder_share"]),
+        )
         for card in demo("menu"):
             card.setdefault("description", descriptions[str(card["id"])])
             db.execute("INSERT OR IGNORE INTO menu VALUES (?,?)", (card["id"], json.dumps(card)))
