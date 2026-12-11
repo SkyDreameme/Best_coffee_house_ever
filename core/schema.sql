@@ -10,7 +10,28 @@ CREATE TABLE IF NOT EXISTS order_flow(
  service_date TEXT NOT NULL, number INTEGER NOT NULL CHECK(number BETWEEN 1 AND 999),
  slot TEXT NOT NULL, status TEXT NOT NULL, load REAL NOT NULL,
  accepted_at TEXT NOT NULL, ready_at TEXT, issued_at TEXT, cancel_reason TEXT,
+ slot_closed_at TEXT, reminded_at TEXT,
  UNIQUE(service_date, number)
+);
+CREATE TABLE IF NOT EXISTS closed_slots(
+ service_date TEXT NOT NULL,
+ slot TEXT NOT NULL,
+ reason TEXT NOT NULL,
+ PRIMARY KEY(service_date, slot)
+);
+CREATE TABLE IF NOT EXISTS slot_config(
+ id INTEGER PRIMARY KEY CHECK(id=1),
+ window_start TEXT NOT NULL DEFAULT '07:45',
+ window_end TEXT NOT NULL DEFAULT '10:30',
+ step_min INTEGER NOT NULL DEFAULT 5,
+ slot_capacity REAL NOT NULL DEFAULT 8.0,
+ preorder_share REAL NOT NULL DEFAULT 0.6,
+ min_lead_min INTEGER NOT NULL DEFAULT 10,
+ order_from TEXT NOT NULL DEFAULT '06:30',
+ cancel_before_min INTEGER NOT NULL DEFAULT 5,
+ ready_keep_min INTEGER NOT NULL DEFAULT 15,
+ max_units INTEGER NOT NULL DEFAULT 5,
+ is_closed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS order_queue ON order_flow(service_date, slot, accepted_at);
 CREATE INDEX IF NOT EXISTS order_expiry ON order_flow(status, ready_at);
