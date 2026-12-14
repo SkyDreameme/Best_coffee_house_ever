@@ -10,7 +10,7 @@ LEASE_SECONDS = 30
 BATCH_SIZE = 10
 
 PENDING = """
-    SELECT id, guest, message, attempts FROM guest_events
+    SELECT id, guest, message, attempts, kind, order_id FROM guest_events
     WHERE delivered_at IS NULL AND retry_after<=? ORDER BY id LIMIT ?
 """
 
@@ -27,8 +27,13 @@ def claim_events():
         return events
 
 
-def send_message(token, guest, message):
-    payload = json.dumps({"chat_id": guest, "text": message}).encode("utf-8")
+def send_message(token, guest, message, order_id=None):
+    body = {"chat_id": guest, "text": message}
+    if order_id is not None:
+        body["reply_markup"] = {"inline_keyboard": [[
+            {"text": "Выбрать другое время", "callback_data": f"move:{order_id}"}
+        ]]}
+    payload = json.dumps(body).encode("utf-8")
     request = Request(f"https://api.telegram.org/bot{token}/sendMessage", data=payload,
                       headers={"Content-Type": "application/json"}, method="POST")
     try:
@@ -39,7 +44,10 @@ def send_message(token, guest, message):
 
 
 def deliver(token, event):
-    sent = send_message(token, event["guest"], event["message"])
+    args = [token, event["guest"], event["message"]]
+    if event["kind"] == "slot.closed":
+        args.append(event["order_id"])
+    sent = send_message(*args)
     now = int(time.time())
     with transaction(True) as db:
         if sent:

@@ -10,12 +10,14 @@ from decimal import Decimal
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
 from core import orders
 from core.reports import daily_summary, excel_csv
-from core.storage import demo, initialize, password_hash, transaction
+from core.storage import ROOT, demo, initialize, password_hash, transaction
 from core.telegram import delivery_worker
 
 
@@ -42,7 +44,7 @@ def sweep_expired(at=None):
             "SELECT 1 FROM order_flow WHERE status=? AND ready_at<=? LIMIT 1", (orders.READY, cutoff)
         ).fetchone()
         pending = db.execute(
-            "SELECT 1 FROM order_flow WHERE status=? AND service_date=? LIMIT 1",
+            "SELECT 1 FROM order_flow WHERE status=? AND service_date<=? LIMIT 1",
             (orders.ACCEPTED, at.date().isoformat()),
         ).fetchone()
     if due or pending:
@@ -77,6 +79,7 @@ class Login(Body):
 class Checkout(Body):
     slot: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
     payment_success: bool
+    cart_version: str | None = None
 
 
 class RescheduleSlot(Body):
@@ -293,8 +296,8 @@ def get_slots_config():
 def patch_slots_config(body: SlotConfigPatch, staff: Manager):
     """Изменить настройки окна слотов (AC-14)."""
     changes = body.model_dump(exclude_unset=True)
-    if not changes:
-        raise HTTPException(422, "Передайте хотя бы одно поле")
+    if not changes or None in changes.values():
+        raise HTTPException(422, "Заполните настройки слотов")
 
     with transaction(True) as db:
         row = db.execute("SELECT * FROM slot_config WHERE id=1").fetchone()
@@ -337,6 +340,12 @@ def patch_slots_config(body: SlotConfigPatch, staff: Manager):
 @app.post("/manager/slots/close")
 def close_slots(body: CloseSlots, staff: Manager):
     """Закрыть диапазон слотов, уведомить гостей и предложить альтернативы (AC-22, BR-14)."""
+    try:
+        interval = date.fromisoformat(body.end_date) - date.fromisoformat(body.start_date)
+        if interval.days > 365:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(422, "Проверьте даты. Допустимый период — до года")
     if body.start_date > body.end_date:
         raise HTTPException(422, "start_date должна быть не позже end_date")
     if body.start_slot > body.end_slot:
@@ -358,6 +367,8 @@ def close_slots(body: CloseSlots, staff: Manager):
                         "INSERT OR REPLACE INTO closed_slots(service_date, slot, reason) VALUES (?,?,?)",
                         (cur_day.isoformat(), s, body.reason),
                     )
+            if cur_day == last_day:
+                break
             cur_day += timedelta(days=1)
 
         rows = db.execute(
@@ -487,6 +498,8 @@ def guest_slots(user: Guest):
             load += (Decimal(str(card["load"])) + line["extra_shot"] * shot_load) * line["qty"]
         return {
             "date": at.date().isoformat(),
+            "load": float(load), "limit": float(orders.capacity(db)),
+            "window": config["window_start"] + "–" + config["window_end"],
             "slots": orders.available_slots(db, at.date(), load, at, config),
         }
 
@@ -544,6 +557,10 @@ def checkout(user: Guest, body: Checkout | None = None):
         if not snapshot["lines"] or any(line["in_stop_list"] for line in snapshot["lines"]):
             raise HTTPException(409, "Корзина пуста или содержит недоступную позицию")
 
+        if body and body.cart_version:
+            from core.cart import cart_version
+            if cart_version(snapshot) != body.cart_version:
+                raise HTTPException(409, "Состав или цена изменились. Проверьте корзину")
         if body is None:
             snapshot["status"] = "Демо"
             order_id = db.execute(
@@ -633,7 +650,7 @@ def guest_reschedule_order(order: int, body: RescheduleSlot, user: Guest):
             raise HTTPException(409, "В выбранном слоте недостаточно места")
         old_slot = row["slot"]
         db.execute(
-            "UPDATE order_flow SET slot=?, slot_closed_at=NULL, cancel_reason=NULL WHERE order_id=?",
+            "UPDATE order_flow SET slot=?, slot_closed_at=NULL, reminded_at=NULL, cancel_reason=NULL WHERE order_id=?",
             (body.slot, order),
         )
         orders.audit(db, at, f"guest:{user}", "order.reschedule", order, {"before": old_slot, "after": body.slot})
@@ -728,6 +745,7 @@ def delete_guest_data(user: Guest):
         db.execute("UPDATE order_flow SET cancel_reason=NULL WHERE order_id IN (SELECT id FROM orders WHERE guest=?)",
                    (user,))
         db.execute("UPDATE orders SET guest=? WHERE guest=?", (orders.ANONYMOUS_GUEST, user))
+        db.execute("UPDATE audit_log SET actor='Обезличено' WHERE actor=?", (f"guest:{user}",))
         db.execute("DELETE FROM guests WHERE id=?", (user,))
 
 
@@ -761,6 +779,7 @@ def barista_orders(day: Annotated[date | None, Query(alias="date")] = None,
             active = row["status"] in orders.NEXT_STATUS
             until_slot = orders.slot_start(day, row["slot"]) - at
             order.update(
+                awaiting_move=bool(row["slot_closed_at"]),
                 guest_name=row["guest_name"],
                 stop_list_items=sorted({line["item_id"] for line in order["lines"] if active and line["item_id"] in stopped}),
                 due_soon=active and timedelta(0) <= until_slot <= timedelta(minutes=5),
@@ -782,6 +801,8 @@ def change_status(order: int, body: StatusChange, staff: Barista):
             reason = (body.reason or "").strip()
             if not reason:
                 raise HTTPException(422, "Укажите причину отмены")
+        elif row["slot_closed_at"]:
+            raise HTTPException(409, "Дождитесь переноса заказа гостем")
         elif orders.NEXT_STATUS.get(row["status"]) != body.status:
             raise HTTPException(409, "Недопустимый переход статуса")
         last_status_at = row["ready_at"] or row["accepted_at"]
@@ -835,3 +856,57 @@ def audit_log(after: Annotated[int | None, Query(ge=0)] = None,
         else:
             rows = db.execute("SELECT * FROM audit_log WHERE id>? ORDER BY id LIMIT ?", (after, limit))
         return [dict(row) | {"changes": json.loads(row["changes"])} for row in rows]
+
+
+# Staff interface. The demo bot preview is available only in scripts.preview.
+
+app.mount("/ui", StaticFiles(directory=ROOT / "web/ui"), name="ui")
+
+
+@app.get("/", include_in_schema=False)
+def panel():
+    return FileResponse(ROOT / "web/ui/index.html")
+
+
+@app.post("/staff/logout", status_code=204)
+@app.post("/manager/logout", status_code=204)
+def logout(staff: Barista, auth: Annotated[HTTPAuthorizationCredentials, Depends(bearer)]):
+    with transaction(True) as db:
+        db.execute("DELETE FROM sessions WHERE token=?", (token_hash(auth.credentials),))
+
+
+class Clock(Body):
+    value: str = Field(pattern=r"^(?:|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)$")
+
+
+@app.get("/staff/clock")
+def clock(staff: Barista):
+    return {"now": orders.timestamp(orders.now()), "demo": bool(os.getenv("DEMO_TIME"))}
+
+
+@app.put("/manager/clock")
+def set_clock(body: Clock, staff: Manager):
+    from datetime import datetime
+    if body.value:
+        try:
+            value = datetime.fromisoformat(body.value)
+            if not 2000 <= value.year <= 2099:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(422, "Проверьте дату и время")
+    # All requests, including the bot, use this single API process.
+    os.environ["DEMO_TIME"] = body.value
+    sweep_expired()
+    return clock(staff)
+
+
+@app.get("/me/orders/{order}/slots")
+def alternatives(order: int, user: Guest):
+    at = orders.now()
+    sweep_expired(at)
+    with guest_transaction(user) as db:
+        row = orders.get_order(db, order)
+        if not row or row["guest"] != user or row["status"] != orders.ACCEPTED:
+            raise HTTPException(409, "Заказ уже нельзя перенести")
+        slots = orders.available_slots(db, row["service_date"], row["load"], at)
+        return {"slots": [s for s in slots if s != row["slot"]]}

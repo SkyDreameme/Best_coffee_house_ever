@@ -1,0 +1,127 @@
+test_close_slots_cancels_orders_and_notifies (test_backend_a.SlotConfig.test_close_slots_cancels_orders_and_notifies)
+AC-22: закрытие слота отменяет принятые заказы и отправляет уведомления гостям. ... ok
+test_close_slots_does_not_affect_non_accepted_orders (test_backend_a.SlotConfig.test_close_slots_does_not_affect_non_accepted_orders)
+POST /manager/slots/close не трогает заказы не в статусе 'Принят'. ... ok
+test_close_slots_empty_reason_rejected (test_backend_a.SlotConfig.test_close_slots_empty_reason_rejected)
+POST /manager/slots/close требует непустую причину. ... ok
+test_close_slots_invalid_date_range_rejected (test_backend_a.SlotConfig.test_close_slots_invalid_date_range_rejected)
+POST /manager/slots/close отклоняет start_date > end_date. ... ok
+test_close_slots_invalid_slot_range_rejected (test_backend_a.SlotConfig.test_close_slots_invalid_slot_range_rejected)
+POST /manager/slots/close отклоняет start_slot > end_slot. ... ok
+test_close_slots_logged_in_audit (test_backend_a.SlotConfig.test_close_slots_logged_in_audit)
+POST /manager/slots/close записывает событие в audit_log. ... ok
+test_close_slots_no_orders_returns_empty (test_backend_a.SlotConfig.test_close_slots_no_orders_returns_empty)
+POST /manager/slots/close без заказов в диапазоне возвращает пустой список. ... ok
+test_close_slots_range_cancels_multiple (test_backend_a.SlotConfig.test_close_slots_range_cancels_multiple)
+POST /manager/slots/close отменяет все заказы в диапазоне слотов. ... ok
+test_close_slots_requires_manager (test_backend_a.SlotConfig.test_close_slots_requires_manager)
+POST /manager/slots/close недоступен гостю и баристе. ... ok
+test_get_slots_config_requires_manager (test_backend_a.SlotConfig.test_get_slots_config_requires_manager)
+GET /manager/slots недоступен гостю и баристе. ... ok
+test_get_slots_config_returns_defaults (test_backend_a.SlotConfig.test_get_slots_config_returns_defaults)
+GET /manager/slots возвращает начальные настройки из settings.json. ... ok
+test_patch_cannot_reduce_limit_below_active_load (test_backend_a.SlotConfig.test_patch_cannot_reduce_limit_below_active_load)
+Снижение лимита ниже текущей загрузки слота проходит (200), но новые заказы в него получают 409. ... ok
+test_patch_empty_body_rejected (test_backend_a.SlotConfig.test_patch_empty_body_rejected)
+PATCH /manager/slots с пустым телом возвращает 422. ... ok
+test_patch_logged_in_audit (test_backend_a.SlotConfig.test_patch_logged_in_audit)
+PATCH /manager/slots записывает изменение в audit_log. ... ok
+test_patch_no_change_not_logged (test_backend_a.SlotConfig.test_patch_no_change_not_logged)
+PATCH /manager/slots без реальных изменений не пишет в audit_log. ... ok
+test_patch_preorder_share_affects_availability (test_backend_a.SlotConfig.test_patch_preorder_share_affects_availability)
+AC-14: снижение preorder_share с 60% до 40% делает занятый слот недоступным. ... ok
+test_patch_requires_manager (test_backend_a.SlotConfig.test_patch_requires_manager)
+PATCH /manager/slots недоступен гостю и баристе. ... ok
+test_patch_slot_capacity (test_backend_a.SlotConfig.test_patch_slot_capacity)
+PATCH /manager/slots меняет slot_capacity, новый лимит вычисляется верно. ... ok
+test_patch_window_and_step (test_backend_a.SlotConfig.test_patch_window_and_step)
+PATCH /manager/slots меняет окно и шаг — проверяем через GET. ... ok
+test_patch_window_start_after_end_rejected (test_backend_a.SlotConfig.test_patch_window_start_after_end_rejected)
+PATCH /manager/slots отклоняет window_start >= window_end. ... ok
+test_preorder_respects_new_step (test_backend_a.SlotConfig.test_preorder_respects_new_step)
+После изменения шага слоты на нечётных значениях недоступны. ... ok
+test_preorder_respects_updated_window (test_backend_a.SlotConfig.test_preorder_respects_updated_window)
+После сужения окна слот за пределами нового окна становится недоступным. ... ok
+test_slot_config_persists_after_seed (test_backend_a.SlotConfig.test_slot_config_persists_after_seed)
+Повторный seed() не сбрасывает вручную изменённую конфигурацию слотов. ... ok
+test_background_delivery_and_expiry (test_backend_b.BackendB.test_background_delivery_and_expiry) ... ok
+test_concurrent_checkout_capacity (test_backend_b.BackendB.test_concurrent_checkout_capacity) ... ok
+test_data_deletion_and_new_profile (test_backend_b.BackendB.test_data_deletion_and_new_profile) ... ok
+test_existing_database_upgrade_preserves_demo_order (test_backend_b.BackendB.test_existing_database_upgrade_preserves_demo_order) ... ok
+test_expiry_boundary_and_issue_race (test_backend_b.BackendB.test_expiry_boundary_and_issue_race) ... ok
+test_queue_search_and_ready_event (test_backend_b.BackendB.test_queue_search_and_ready_event) ... ok
+test_seed_summary_csv_and_reset (test_backend_b.BackendB.test_seed_summary_csv_and_reset) ... ok
+test_staff_roles (test_backend_b.BackendB.test_staff_roles) ... ok
+test_stop_list_and_cancellation (test_backend_b.BackendB.test_stop_list_and_cancellation) ... ok
+test_telegram_delivery_retries_and_marks_sent (test_backend_b.BackendB.test_telegram_delivery_retries_and_marks_sent) ... ok
+test_cart_accumulation_and_uniqueness (test_iteration.Iteration.test_cart_accumulation_and_uniqueness)
+При добавлении одинаковых позиций они объединяются в одну строку ... ok
+test_cart_total_calculation (test_iteration.Iteration.test_cart_total_calculation)
+Проверка корректного расчёта итога корзины ... ok
+test_catalog_and_seed (test_iteration.Iteration.test_catalog_and_seed) ... ok
+test_consent_requirement (test_iteration.Iteration.test_consent_requirement)
+Заказ без согласия запрещён ... ok
+test_default_milk_selection (test_iteration.Iteration.test_default_milk_selection)
+При добавлении позиции с молоком без указания вида используется коровье по умолчанию ... ok
+test_empty_cart_operations (test_iteration.Iteration.test_empty_cart_operations)
+Операции с пустой корзиной ... ok
+test_guest_not_found (test_iteration.Iteration.test_guest_not_found)
+Попытка операции для несуществующего гостя должна быть отклонена ... ok
+test_invalid_bot_key (test_iteration.Iteration.test_invalid_bot_key)
+Попытка операции с неверным X-Bot-Key должна быть отклонена ... ok
+test_invalid_milk (test_iteration.Iteration.test_invalid_milk)
+Несуществующий вид молока должен быть отклонён ... ok
+test_invalid_sizes (test_iteration.Iteration.test_invalid_sizes)
+Запрос размера, недоступного для позиции, должен быть отклонён ... ok
+test_items_without_milk (test_iteration.Iteration.test_items_without_milk)
+Позиции без молока не должны позволять выбор молока ... ok
+test_items_without_modifiers (test_iteration.Iteration.test_items_without_modifiers)
+Позиции без добавок не должны их позволять ... ok
+test_limit_and_changes (test_iteration.Iteration.test_limit_and_changes) ... ok
+test_manager_access (test_iteration.Iteration.test_manager_access) ... ok
+test_manager_auth_errors (test_iteration.Iteration.test_manager_auth_errors)
+Проверка ошибок при работе с менеджер-панелью ... ok
+test_menu_edit_does_not_affect_snapshots (test_iteration.Iteration.test_menu_edit_does_not_affect_snapshots)
+Изменение меню не влияет на уже оформленные заказы ... ok
+test_menu_item_not_found (test_iteration.Iteration.test_menu_item_not_found)
+Попытка добавить несуществующую позицию должна быть отклонена ... ok
+test_milk_and_sizes (test_iteration.Iteration.test_milk_and_sizes)
+Проверка расчёта цен для разных молок и размеров ... ok
+test_modifiers_syrup_and_shot (test_iteration.Iteration.test_modifiers_syrup_and_shot)
+Проверка добавок: сироп (+40) и доп. эспрессо (+70) ... ok
+test_multiple_orders_from_guest (test_iteration.Iteration.test_multiple_orders_from_guest)
+Гость может сделать несколько заказов ... ok
+test_negative_prices_prevented (test_iteration.Iteration.test_negative_prices_prevented)
+Менеджер не может установить цену, при которой хотя бы один размер будет неположительным ... ok
+test_nonexistent_cart_line (test_iteration.Iteration.test_nonexistent_cart_line)
+Попытка изменить/удалить несуществующую строку корзины должна быть отклонена ... ok
+test_order_contains_all_fields (test_iteration.Iteration.test_order_contains_all_fields)
+Заказ содержит все необходимые поля ... ok
+test_order_isolation_between_guests (test_iteration.Iteration.test_order_isolation_between_guests)
+Гость не может видеть чужие заказы ... ok
+test_order_snapshot (test_iteration.Iteration.test_order_snapshot) ... ok
+test_parallel_add (test_iteration.Iteration.test_parallel_add) ... ok
+test_reference_carts (test_iteration.Iteration.test_reference_carts) ... ok
+test_separate_carts (test_iteration.Iteration.test_separate_carts)
+Корзины разных гостей независимы ... ok
+test_start_endpoint (test_iteration.Iteration.test_start_endpoint)
+GET /me/start возвращает имя гостя и статус согласия ... ok
+test_stop_list_items (test_iteration.Iteration.test_stop_list_items)
+Позиции в стоп-листе нельзя добавить или увеличить ... ok
+test_big_order_and_filter (test_ui.Screens.test_big_order_and_filter) ... ok
+test_capacity_boundary (test_ui.Screens.test_capacity_boundary) ... ok
+test_closed_slot_notification_and_timeout (test_ui.Screens.test_closed_slot_notification_and_timeout) ... ok
+test_consent (test_ui.Screens.test_consent) ... ok
+test_guest_cancel_cutoff_seconds (test_ui.Screens.test_guest_cancel_cutoff_seconds) ... ok
+test_manager (test_ui.Screens.test_manager) ... ok
+test_move (test_ui.Screens.test_move) ... ok
+test_peak (test_ui.Screens.test_peak) ... ok
+test_price_confirmed_again_after_edit (test_ui.Screens.test_price_confirmed_again_after_edit) ... ok
+test_shift (test_ui.Screens.test_shift) ... ok
+test_t1 (test_ui.Screens.test_t1) ... ok
+test_t3 (test_ui.Screens.test_t3) ... ok
+
+----------------------------------------------------------------------
+Ran 75 tests in 32.815s
+
+OK
