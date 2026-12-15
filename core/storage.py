@@ -43,7 +43,7 @@ def _ensure_column(db, table, column, ddl):
 
 
 def initialize():
-    statements = (ROOT / "core/schema.sql").read_text().split(";")
+    statements = (ROOT / "core/schema.sql").read_text(encoding="utf-8").split(";")
     with transaction(True) as db:
         for statement in statements:
             if statement.strip():

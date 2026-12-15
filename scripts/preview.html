@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Первый глоток · Пример диалога</title>
+<link rel="stylesheet" href="/ui/style.css">
+<style>
+body{max-width:470px;margin:2vh auto;padding:10px;background:#e8eee7}
+header{padding:14px 18px;border-radius:20px 20px 0 0}
+header select{color:var(--ink)}
+@supports not (aspect-ratio: 1){section button+button,form button{margin-left:5px}}
+header small{color:#d7efe3;display:block}
+article{background:white;padding:18px;border-radius:4px 16px 16px;white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 5px}
+main{padding:15px;background:#cedfd3;border-radius:0 0 20px 20px}
+section{padding:0}section div{display:flex;gap:4px;margin:4px 0}
+button{flex:1;background:#356657;color:white;border:0;padding:7px;font-size:14px}
+button:hover{background:#184738}
+form{margin-top:16px;display:flex;gap:5px}
+input{margin:0;min-width:0}a{color:inherit}footer{text-align:center;padding:15px}
+</style>
+<header class="flex"><div class="grow"><strong>Первый глоток</strong><small>Предпросмотр бота</small></div>
+<select aria-label="Гость"><option>Павел</option><option>Алина</option><option>Ольга</option></select></header>
+<main><aside hidden class="warn" aria-live="polite"></aside><article aria-live="polite"></article><section></section>
+<form><input placeholder="Сообщение или /start" required aria-label="Сообщение"><button>Отправить</button></form></main>
+<footer><a href="/" target="_blank">Панель сотрудников ↗</a></footer>
+<script>
+const person=document.querySelector('select'), input=document.querySelector('input');
+const body=document.querySelector('article'), keys=document.querySelector('section');
+async function send(action){
+  document.querySelector('main').inert=person.disabled=true;
+  try{
+    const response=await fetch('/preview/'+person.selectedIndex,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})});
+    const result=await response.json();
+    body.textContent=result.text;
+    keys.textContent='';
+    for(const row of result.reply_markup.inline_keyboard){
+      const group=document.createElement('div');
+      for(const key of row){
+        const button=document.createElement('button');
+        button.textContent=key.text;
+        button.onclick=()=>send(key.callback_data);
+        group.append(button);
+      }
+      keys.append(group);
+    }
+  }catch{body.textContent='Не удалось загрузить ответ. Запустите стенд и отправьте /start.'}
+  finally{document.querySelector('main').inert=person.disabled=false}
+}
+const notice=document.querySelector('aside'), cursors=[0,0,0];
+person.onchange=()=>{notice.hidden=true;send('/start')};
+async function poll(){
+  const index=person.selectedIndex;
+  try {
+    const result=await fetch('/preview/'+index+'/events?after='+cursors[index]);
+    if(!result.ok) return;
+    const events=await result.json();
+    if(index!==person.selectedIndex || !events.length) return;
+    notice.textContent='';
+    for(const event of events){
+      cursors[index]=event.id;
+      const line=document.createElement('p');
+      line.textContent=event.message;
+      notice.append(line);
+      const button=document.createElement('button');
+      button.textContent=event.kind==='slot.closed'?'Перенести':'Открыть заказ';
+      button.onclick=()=>{notice.hidden=true;send((event.kind==='slot.closed'?'move:':'view:')+event.order_id)};
+      notice.append(button);
+    }
+    const hide=document.createElement('button');
+    hide.textContent='Скрыть';
+    hide.onclick=()=>notice.hidden=true;
+    notice.append(hide);
+    notice.hidden=false;
+  }catch{} finally {setTimeout(poll,1600)}
+}
+poll();
+document.querySelector('form').onsubmit=e=>{e.preventDefault();send(input.value.trim()==='/start'?'/start':'help');input.value=''};
+send('/start');
+</script></html>

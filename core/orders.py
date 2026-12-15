@@ -156,7 +156,10 @@ def set_status(db, row, status, actor, at, reason=None):
            slot_closed_at=NULL WHERE order_id=?""",
         (status, reason, stamp if status == READY else None, stamp if status == ISSUED else None, row["id"]),
     )
-    audit(db, at, actor, "order.status", row["id"], {"before": row["status"], "after": status})
+    changes = {"before": row["status"], "after": status}
+    if status in CANCELLED:
+        changes["refund_rub"] = json.loads(row["snapshot"])["total_rub"]
+    audit(db, at, actor, "order.status", row["id"], changes)
     number = f'{row["number"]:03d}'
     messages = {
         READY: ("order.ready", f"Заказ № {number} готов. Заберите его у бариста."),
@@ -189,7 +192,7 @@ def process_scheduled_events(db, at):
     cancel_lead = timedelta(minutes=config["cancel_before_min"])
     day_str = at.date().isoformat()
     rows = db.execute(
-        ORDER_SELECT + " WHERE order_flow.status=? AND order_flow.service_date=?",
+        ORDER_SELECT + " WHERE order_flow.status=? AND order_flow.service_date<=?",
         (ACCEPTED, day_str),
     ).fetchall()
     for row in rows:

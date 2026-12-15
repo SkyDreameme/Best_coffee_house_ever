@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Первый глоток · Смена</title>
+<link rel="stylesheet" href="/ui/style.css">
+<header><div class="wrap flex">
+<svg width="44" height="44" viewBox="0 0 48 48" fill="none" stroke="#ffd28c" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
+<path d="M6 22h30a15 15 0 0 1-30 0Zm30 1h3a5 5 0 0 1 0 10h-6M9 41h25M21 5v4M10 8l3 4m19-4-3 4M4 16l4 1m30-1-4 1"/><path d="M14 19a7 7 0 0 1 14 0" fill="#ffd28c"/></svg>
+<strong>Первый глоток</strong>
+<div class="grow"></div><span id="role">Панель сотрудников</span><button hidden id="logout">Выйти</button>
+</div></header>
+<main class="wrap">
+<form id="login" class="box" hidden>
+<div class="art"></div><section>
+<h1>Вход в панель</h1>
+<label>Логин<input name="login" autocomplete="username" required></label>
+<label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
+<p role="alert"></p><button class="primary">Войти</button></section>
+</form>
+<div id="desk" hidden>
+<div class="tabs">
+<button data-tab="queue">Очередь</button>
+<button data-tab="stock">Стоп-лист</button>
+<button data-tab="workspace" class="manager">Меню</button>
+<button data-tab="settings" class="manager">Слоты и время</button>
+<button data-tab="report" class="manager">Сводка</button>
+<button data-tab="audit" class="manager">Журнал</button>
+<span class="grow"></span><small id="clock"></small>
+</div>
+<div id="queue" class="page" hidden>
+<div class="flex title"><h1>Очередь</h1><span id="active"></span><span class="grow"></span>
+<select id="stage" aria-label="Статус"><option>В работе</option><option>Все заказы</option><option>Принят</option><option>Готовится</option><option>Готов</option><option>Выдан</option><option>Отменены</option><option>Просрочен</option></select>
+<input type="search" placeholder="Номер или имя" aria-label="Номер или имя" maxlength="128" id="query"></div>
+<div id="board"></div></div>
+<div id="stock" class="page" hidden>
+<div class="flex title"><h1>Стоп-лист</h1><span class="grow"></span><input type="search" id="find" placeholder="Название позиции" aria-label="Название позиции"></div>
+<p>Нажмите на позицию, чтобы изменить доступность. Изменения сохраняются сразу.</p><div id="products" class="tiles"></div>
+</div>
+<div id="settings" class="page" hidden>
+<div class="title"><h1>Слоты и время</h1></div>
+<div class="columns">
+<section class="box"><h2>Часы стенда</h2>
+<form id="timeForm"><label>Дата и время по Москве<input name="value" type="datetime-local" step="1" required></label>
+<div class="flex"><button class="primary">Установить</button><button type="button" id="live">Реальное время</button></div>
+<p>Демо-время стоит на месте. Перевод вперёд запускает таймеры. Перевод назад не отменяет смену статусов.</p></form>
+<h2>Быстрый переход</h2><div class="shortcuts">
+<button data-at="08:20">08:20 · старт</button><button data-at="08:32">08:32 · готовность</button><button data-at="08:47">08:47 · просрочка</button></div></section>
+<form class="box" id="limits"><section><h2>Настройки выдачи</h2>
+<div class="pair"><label>Начало<input type="time" name="window_start" required></label><label>Конец<input type="time" name="window_end" required></label></div>
+<div class="pair"><label>Шаг, мин<input name="step_min" type="number" min="1" max="60" required></label>
+<label>Ёмкость, бариста-мин<input name="slot_capacity" type="number" step="any" min="0.01" required></label></div>
+<label>Доля предзаказа, %<input type="number" name="preorder_share" min="0.01" step="any" max="100" required></label>
+<p id="limit"></p><button class="primary">Сохранить настройки</button></section></form>
+<form class="box" id="closing"><section><h2>Закрыть выдачу</h2>
+<div class="pair"><label>С даты<input name="start_date" type="date" required></label><label>По дату<input name="end_date" type="date" required></label>
+<label>Слот от<input name="start_slot" type="time" required></label><label>По включительно<input name="end_slot" type="time" required></label></div>
+<label>Причина<input name="reason" required maxlength="300" pattern=".*\S.*"></label>
+<p>Гости смогут перенести принятые заказы. За 5 минут до выдачи оставшиеся заказы в закрытом слоте отменятся.</p>
+<button class="danger">Закрыть диапазон</button><p id="affected"></p></section></form>
+</div></div>
+<div id="report" class="page" hidden>
+<div class="flex title"><h1>Сводка за день</h1><span class="grow"></span><input type="date" id="day" aria-label="День отчёта"><button id="csv">Скачать CSV ↓</button></div>
+<div id="stats"></div></div>
+<div id="audit" class="page" hidden><div class="flex title"><h1>Журнал действий</h1><button id="refresh">Обновить</button></div>
+<div class="box" id="entries"></div></div>
+</div>
+<div id="workspace" class="page" hidden>
+<div class="flex title"><h1>Меню кофейни</h1><span id="count"></span><div class="grow"></div>
+<input type="search" id="search" placeholder="Поиск по названию" aria-label="Поиск по названию"></div>
+<div class="grid">
+<div><nav aria-label="Категории"></nav>
+<div class="box" id="list"></div></div>
+<form id="edit" class="box" hidden>
+<div class="art"><span>Карточка позиции</span><button type="button" aria-label="Закрыть" id="close">×</button></div>
+<section>
+<label>Название<input name="name" required pattern=".*\S.*"></label>
+<div class="pair"><label>Цена M, ₽<input type="number" name="price_m" required min="1"></label>
+<label>Нагрузка, мин<input type="number" name="load" required min="0.001" step="any"></label></div>
+<label>Описание<textarea name="description" rows="2" required></textarea></label>
+<label>Аллергены <small>через запятую</small><input name="allergens" placeholder="Нет указанных аллергенов"></label>
+<label class="switch"><input type="checkbox" name="in_stop_list">В стоп-листе</label>
+<p role="alert"></p>
+<div class="flex"><button class="primary">Сохранить</button><button type="reset">Сбросить</button></div>
+</section></form>
+</div></div>
+</main><output hidden></output>
+<script src="/ui/app.js"></script>
+<script src="/ui/shift.js"></script>
+</html>
